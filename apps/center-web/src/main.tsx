@@ -19,6 +19,7 @@ type CenterManifest = {
   center: string;
   shiftId: number;
   centerPublicKey: string;
+  paperGenerated: boolean;
   questions: Array<{
     questionId: number;
     objectId: string;
@@ -114,11 +115,14 @@ function CenterApp() {
   const [releaseWindow, setReleaseWindow] = useState<{ opensAt: number; closesAt: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("Connect your registered center wallet to begin.");
+  const [statusKind, setStatusKind] = useState<"info" | "pending" | "success" | "error">("info");
 
   useEffect(() => {
     if (!manager || !manifest || !signer) {
       setChainTimestamp(null);
       setReleaseWindow(null);
+      setGeneratedKey(null);
+      setStatusKind("info");
       return;
     }
     let active = true;
@@ -164,6 +168,8 @@ function CenterApp() {
       setPaper(null);
       setChainTimestamp(null);
       setReleaseWindow(null);
+      setGeneratedKey(null);
+      setStatusKind("info");
       setStatus(accounts.length
         ? "Wallet account changed. Connect the selected registered center wallet."
         : "Wallet disconnected. Connect a registered center wallet to continue.");
@@ -182,6 +188,8 @@ function CenterApp() {
     setPaper(null);
     setChainTimestamp(null);
     setReleaseWindow(null);
+    setGeneratedKey(null);
+    setStatusKind("info");
     setStatus("Disconnected from this center session. Select another wallet in MetaMask, then connect again.");
   }
 
@@ -217,6 +225,17 @@ function CenterApp() {
     setAccount(address);
     setManifest(centerManifest);
     setStatus(`Connected to shift ${centerManifest.shiftId}. Fetch and verify ciphertexts before the key window.`);
+    setStatusKind("success");
+  }
+
+  async function refreshManifest(): Promise<void> {
+    if (!account) throw new Error("Connect a registered center first");
+    const updated = await responseJson<CenterManifest>(await fetch(`${API_BASE}/v1/centers/${account}/manifest`));
+    setManifest(updated);
+    setStatus(updated.paperGenerated
+      ? "Shift paper is ready. Fetch and verify its encrypted questions before the key window."
+      : "You are logged in. The administrator has not generated the shift paper yet.");
+    setStatusKind(updated.paperGenerated ? "success" : "info");
   }
 
   async function importCenterKey(file?: File): Promise<void> {
@@ -230,6 +249,7 @@ function CenterApp() {
     }
     setCenterKey(parsed);
     setStatus("Center private key loaded in this browser session.");
+    setStatusKind("success");
   }
 
   async function generateCenterKey(): Promise<void> {
@@ -241,11 +261,13 @@ function CenterApp() {
       JSON.stringify({ publicKey: pair.publicKey, privateKey: pair.privateKey }, null, 2),
     );
     setStatus("Center key file downloaded. Share only the public key for registration; keep the private key file with the center.");
+    setStatusKind("success");
   }
 
   async function fetchCiphertexts(): Promise<void> {
     if (!manifest) throw new Error("Connect a registered center first");
     setBusy(true);
+    setStatusKind("pending");
     try {
       const fetched = new Map<number, Uint8Array>();
       await Promise.all(manifest.questions.map(async (question) => {
@@ -257,6 +279,7 @@ function CenterApp() {
       }));
       setCiphertexts(fetched);
       setStatus(`Downloaded and verified ${fetched.size} encrypted question blobs. No keys were requested.`);
+      setStatusKind("success");
     } finally {
       setBusy(false);
     }
@@ -266,6 +289,7 @@ function CenterApp() {
     if (!manifest || !manager || !signer || !centerKey) throw new Error("Connect the center wallet and import its key file first");
     if (ciphertexts.size !== 75) throw new Error("Fetch and verify all 75 ciphertexts before requesting keys");
     setBusy(true);
+    setStatusKind("pending");
     try {
       const shiftState = await manager.getFunction("shifts")(manifest.shiftId);
       const keyOpenBefore = Number(await manager.getFunction("keyOpenBefore")());
@@ -363,6 +387,7 @@ function CenterApp() {
       downloadFile(`eplps-shift-${manifest.shiftId}-paper.json`, "application/json", JSON.stringify(paperJson, null, 2));
       downloadFile(`eplps-shift-${manifest.shiftId}-paper.html`, "text/html", makePrintablePaper(account, manifest.shiftId, orderedPaper));
       setStatus("Paper verified and exported. The printable HTML excludes correct answers.");
+      setStatusKind("success");
     } finally {
       setBusy(false);
     }
@@ -373,26 +398,67 @@ function CenterApp() {
       await action();
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "The operation failed");
+      setStatusKind("error");
     }
   }
 
-  return <main>
-    <header><p className="eyebrow">EPLPS · EXAM CENTER</p><h1>Prepare your exam paper</h1><p>Verify encrypted materials early, then request your shift keys during the release window.</p></header>
-    <section className="card"><h2>Center key setup</h2><p>Generate an X25519 key pair on this device. Give the public key to the administrator for registration and keep the downloaded private key file secure.</p><button disabled={busy} onClick={() => void run(generateCenterKey)}>Generate center key file</button>{generatedKey && <p className="public-key"><strong>Public key for registration</strong><code>{generatedKey.publicKey}</code></p>}</section>
-    {!account ? <section className="card"><h2>Connect registered center wallet</h2><p>Your center key stays in this browser session. The paper is available only during your assigned shift window.</p><button onClick={() => void run(connectWallet)}>Connect wallet</button></section> : <>
-      <section className="card summary"><div><span>Center</span><strong>{account}</strong></div><div><span>Assigned shift</span><strong>{manifest?.shiftId}</strong></div><div><span>Ciphertexts verified</span><strong>{ciphertexts.size} / 75</strong></div><button disabled={busy} onClick={() => void run(switchWallet)}>Switch wallet</button><button disabled={busy} onClick={disconnectWallet}>Disconnect</button></section>
-      <section className="card"><h2>Key-release window</h2>{releaseWindow && chainTimestamp !== null ? chainTimestamp < releaseWindow.opensAt
-        ? <p>Keys available in <strong>{formatDuration(releaseWindow.opensAt - chainTimestamp)}</strong> (chain time).</p>
-        : chainTimestamp > releaseWindow.closesAt
-          ? <p>This shift’s key-release window closed {formatDuration(chainTimestamp - releaseWindow.closesAt)} ago (chain time).</p>
-          : <p>Open now · closes in <strong>{formatDuration(releaseWindow.closesAt - chainTimestamp)}</strong> (chain time).</p>
-        : <p>Reading this shift’s schedule from the chain…</p>}<small>The countdown follows the latest chain block. The local demo chain may need its time advanced manually.</small></section>
-      <section className="card"><h2>1. Fetch encrypted paper</h2><p>Download and hash-check all ciphertexts. This step does not release question keys.</p><button disabled={busy} onClick={() => void run(fetchCiphertexts)}>{busy ? "Working…" : "Fetch and verify ciphertexts"}</button></section>
-      <section className="card"><h2>2. Load center key</h2><p>Select the center’s key file. The private key is used locally and is not uploaded.</p><input type="file" accept="application/json,.json" onChange={(event) => void run(() => importCenterKey(event.target.files?.[0]))} />{centerKey && <p className="success">Matching center key loaded in this session.</p>}</section>
-      <section className="card"><h2>3. Request shares and build paper</h2><p>Three of five question-key shares are released only inside this center’s shift window. The center reconstructs keys locally. The exported paper contains no answers.</p><button disabled={busy || !centerKey || ciphertexts.size !== 75} onClick={() => void run(requestAndBuildPaper)}>{busy ? "Working…" : "Request shares and export paper"}</button>{paper && <p className="success">Paper ready · {paper.length} questions.</p>}</section>
-    </>}
-    <p className="status" role="status">{status}</p>
-  </main>;
+  const windowOpen = Boolean(releaseWindow && chainTimestamp !== null && chainTimestamp >= releaseWindow.opensAt && chainTimestamp <= releaseWindow.closesAt);
+  const beforeWindow = Boolean(releaseWindow && chainTimestamp !== null && chainTimestamp < releaseWindow.opensAt);
+  const releaseCountdown = beforeWindow && releaseWindow && chainTimestamp !== null ? formatDuration(releaseWindow.opensAt - chainTimestamp) : "";
+
+  return <div className="center-app">
+    <header className="portal-topbar">
+      <a className="portal-brand" href="#top"><span className="portal-brand-mark">E</span><span><strong>EPLPS</strong><small>Exam center</small></span></a>
+      <div className="portal-account">
+        {account ? <>
+          <div className="portal-account-identity"><span className="portal-account-dot" /><span><small>Connected center</small><strong title={account}>{account.slice(0, 8)}…{account.slice(-6)}</strong></span><button className="portal-copy" type="button" onClick={() => void navigator.clipboard.writeText(account).then(() => { setStatus("Wallet address copied."); setStatusKind("success"); }).catch(() => { setStatus("Could not copy wallet address."); setStatusKind("error"); })}>Copy</button></div>
+          <button className="portal-button portal-button-outline portal-button-small" type="button" disabled={busy} onClick={() => void run(switchWallet)}>Switch</button>
+          <button className="portal-button portal-button-outline portal-button-small" type="button" disabled={busy} onClick={disconnectWallet}>Log out</button>
+        </> : <button className="portal-button portal-button-primary" type="button" onClick={() => void run(connectWallet)}>Log in with wallet</button>}
+      </div>
+    </header>
+
+    {!account ? <main className="center-login-layout" id="top">
+      <section className="center-panel key-setup-panel"><div className="center-panel-heading"><span className="center-step-number">01</span><div><h2>Prepare center key</h2><p>Generate a key file before the administrator registers this center.</p></div></div><p className="key-security-note">Keep the downloaded private key file secure. Give only its public key to the administrator.</p><button className="portal-button portal-button-outline" type="button" disabled={busy} onClick={() => void run(generateCenterKey)}>Generate center key file</button>{generatedKey && <div className="generated-public-key"><strong>Public key for registration</strong><code>{generatedKey.publicKey}</code><button className="portal-button portal-button-outline portal-button-small" type="button" onClick={() => void navigator.clipboard.writeText(generatedKey.publicKey).then(() => { setStatus("Public key copied."); setStatusKind("success"); }).catch(() => { setStatus("Could not copy public key."); setStatusKind("error"); })}>Copy public key</button></div>}</section>
+      <section className="center-login-card"><span className="center-login-mark">E</span><h1>Prepare your assigned paper</h1><p>Connect the registered center wallet to fetch encrypted questions and request shares during the assigned release window.</p><button className="portal-button portal-button-primary portal-button-wide" type="button" onClick={() => void run(connectWallet)}>Connect registered center wallet</button><div className={`portal-status portal-status-${statusKind}`} role="status"><i />{status}</div></section>
+    </main> : <main className="center-main" id="top">
+      <div className="center-page-heading"><div><h1>Prepare your exam paper</h1><p>Fetch and verify encrypted files early. Question keys are released only during your assigned window.</p></div><button className="portal-button portal-button-outline" type="button" disabled={busy} onClick={() => void run(refreshManifest)}>Refresh paper status</button></div>
+
+      <section className="center-summary">
+        <div><span>Assigned shift</span><strong>Shift {manifest?.shiftId}</strong></div>
+        <div><span>Ciphertexts verified</span><strong className={ciphertexts.size === 75 ? "summary-success" : ""}>{ciphertexts.size} / 75</strong></div>
+        <div><span>Center key</span><strong className={centerKey ? "summary-success" : ""}>{centerKey ? "Ready" : "Not loaded"}</strong></div>
+      </section>
+
+      <ol className="center-stepper" aria-label="Center paper steps">
+        <li className={ciphertexts.size === 75 && centerKey ? "step-done" : "step-current"}><span>{ciphertexts.size === 75 && centerKey ? "✓" : "1"}</span><strong>Fetch and verify</strong></li>
+        <li className={windowOpen ? "step-current" : beforeWindow ? "step-upcoming" : "step-upcoming"}><span>2</span><strong>Wait for release</strong></li>
+        <li className={paper ? "step-done" : windowOpen ? "step-current" : "step-upcoming"}><span>{paper ? "✓" : "3"}</span><strong>Request and export</strong></li>
+      </ol>
+
+      <div className={`portal-status portal-status-${statusKind}`} role="status"><i />{status}</div>
+
+      <section className="center-panel">
+        <div className="center-panel-heading"><span className="center-step-number">01</span><div><h2>Fetch and verify encrypted questions</h2><p>{manifest?.paperGenerated ? "Download all 75 encrypted files and compare their hashes with the records on chain. This does not release question keys." : "The administrator must generate the shift paper before its encrypted questions are available."}</p></div></div>
+        <div className="center-prep-grid">
+          <div className="center-prep-item"><div className="prep-item-title"><span className={ciphertexts.size === 75 ? "prep-check complete" : "prep-check"}>{ciphertexts.size === 75 ? "✓" : "1"}</span><div><strong>Encrypted question files</strong><small>{ciphertexts.size === 75 ? "All files downloaded and verified." : manifest?.paperGenerated ? "Files are kept in browser memory for this session." : "Available after the shift paper is generated."}</small></div></div><button className="portal-button portal-button-outline" type="button" disabled={busy || !manifest?.paperGenerated} onClick={() => void run(fetchCiphertexts)}>{busy ? "Fetching files…" : !manifest?.paperGenerated ? "Paper not generated yet" : ciphertexts.size === 75 ? "Fetch again" : "Fetch and verify 75 files"}</button></div>
+          <div className="center-prep-item"><div className="prep-item-title"><span className={centerKey ? "prep-check complete" : "prep-check"}>{centerKey ? "✓" : "2"}</span><div><strong>Center private key</strong><small>{centerKey ? "Matching key loaded in this browser session." : "Select the key file matching the public key registered for this center."}</small></div></div><label className="center-file-picker"><span>{centerKey ? "Choose another key file" : "Choose center key file"}</span><input type="file" accept="application/json,.json" onChange={(event) => void run(() => importCenterKey(event.target.files?.[0]))} /></label></div>
+        </div>
+      </section>
+
+      <section className={`release-panel ${windowOpen ? "release-open" : ""} ${!windowOpen && !beforeWindow ? "release-closed" : ""}`}>
+        <div className="release-panel-copy"><h2>Shift {manifest?.shiftId} · {windowOpen ? "Release window is open" : beforeWindow ? "Waiting for key release" : "Release window has closed"}</h2><p>{windowOpen ? "The center can request the question-key shares now." : beforeWindow ? "The key holders will respond only during this shift’s assigned window." : "This center can no longer request keys for this shift."}</p><small>Window: 15 minutes before shift start through 30 minutes after · times follow the chain clock.</small></div>
+        <div className="release-countdown">{releaseWindow && chainTimestamp !== null ? windowOpen ? <><strong>OPEN</strong><span>Closes in {formatDuration(Math.max(0, releaseWindow.closesAt - chainTimestamp))}</span></> : beforeWindow ? <><strong>{releaseCountdown}</strong><span>until shares are available</span></> : <><strong>Closed</strong><span>{formatDuration(chainTimestamp - releaseWindow.closesAt)} ago</span></> : <><strong>—</strong><span>Reading shift schedule…</span></>}</div>
+      </section>
+
+      <section className="center-panel request-panel">
+        <div className="center-panel-heading"><span className="center-step-number">03</span><div><h2>Request shares and export paper</h2><p>Three of five verified holder packages are enough to decrypt the questions locally in this browser.</p></div></div>
+        <button className="portal-button portal-button-primary" type="button" disabled={busy || !centerKey || ciphertexts.size !== 75 || !windowOpen || Boolean(paper)} onClick={() => void run(requestAndBuildPaper)}>{busy ? "Requesting shares and building paper…" : paper ? "Paper exported" : !centerKey || ciphertexts.size !== 75 ? "Complete the checks above first" : !windowOpen && beforeWindow ? `Available in ${releaseCountdown}` : !windowOpen ? "Release window closed" : "Request shares and export paper"}</button>
+        {paper && <div className="paper-ready"><span className="validation-check">✓</span><div><strong>Paper ready · {paper.length} questions</strong><small>Printable HTML and paper-order JSON were downloaded. The printable paper excludes correct answers.</small></div></div>}
+        <p className="center-footnote">The local demo chain can pause between blocks; its clock may need to be advanced for the countdown to move.</p>
+      </section>
+    </main>}
+  </div>;
 }
 
 createRoot(document.getElementById("root")!).render(<React.StrictMode><CenterApp /></React.StrictMode>);

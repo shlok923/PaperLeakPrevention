@@ -203,12 +203,13 @@ app.get<{ Params: { center: string } }>("/v1/centers/:center/manifest", async (r
   const centerState = await contract.getFunction("centers")(center);
   if (!centerState.registered || centerState.revoked) return reply.code(403).send({ error: "center_not_eligible" });
   const phase = Number(await contract.getFunction("phase")());
-  if (phase < 3) return reply.code(409).send({ error: "shift_paper_not_generated" });
   const shiftId = Number(centerState.shiftId);
-  const ids = await contract.getFunction("getShiftQuestions")(shiftId) as readonly (bigint | number)[];
-  if (ids.length !== 75) return reply.code(409).send({ error: "shift_paper_not_generated" });
+  const ids = phase >= 3
+    ? await contract.getFunction("getShiftQuestions")(shiftId) as readonly (bigint | number)[]
+    : [];
+  const paperGenerated = ids.length === 75;
 
-  const questions = await Promise.all(ids.map(async (rawId) => {
+  const questions = await Promise.all((paperGenerated ? ids : []).map(async (rawId) => {
     const questionId = Number(rawId);
     const submission = await contract.getFunction("getSubmission")(questionId);
     return {
@@ -226,6 +227,7 @@ app.get<{ Params: { center: string } }>("/v1/centers/:center/manifest", async (r
     center,
     shiftId,
     centerPublicKey: centerState.x25519PubKey as string,
+    paperGenerated,
     questions,
   });
 });
